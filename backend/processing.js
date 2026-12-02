@@ -20,16 +20,20 @@ export async function processOne(tenantId=null){
  return tx(async c=>{
  const {rows:[e]}=await c.query("SELECT * FROM events WHERE processing_state='PENDING' AND next_attempt_at<=now() AND ($1::text IS NULL OR tenant_id=$1) ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1",[tenantId]);if(!e)return false;
  const actor={id:'ingestion-worker',tenant_id:e.tenant_id};
+ // Write supplementary metadata to MongoDB. A MongoDB failure is logged but does
+ // NOT block alert creation — alerts rely only on PostgreSQL and must fire even
+ // when MongoDB is temporarily unavailable (e.g. dev without Docker running).
  try{
   const b=e.envelope;const rule=classify(b);
   const detail={...b,tenantId:e.tenant_id,occurredAt:new Date(b.occurredAt)};
   if(b.type==='telemetry')detail.expiresAt=new Date(Date.now()+90*86400000);
   await docs.collection('telemetry_events').updateOne({tenantId:e.tenant_id,eventId:e.id},{$setOnInsert:detail},{upsert:true});
   if(b.type!=='telemetry')await docs.collection('ai_results').updateOne({tenantId:e.tenant_id,eventId:e.id},{$setOnInsert:aiResult(e,b,rule)},{upsert:true});
- }catch{
-  const attempts=e.attempts+1;const state=attempts>=5?'QUARANTINED':'PENDING';
-  await c.query('UPDATE events SET attempts=$3,processing_state=$4,last_error=$5,next_attempt_at=now()+($6 * interval \'1 second\') WHERE tenant_id=$1 AND id=$2',[e.tenant_id,e.id,attempts,state,'MONGO_UNAVAILABLE',Math.min(60,2**attempts)]);
-  await audit(c,actor,'INGESTION_RETRY',e.id,e.house_id,{attempts,state},e.correlation_id);return true;
+ }catch(mongoErr){
+  // Log the MongoDB failure so it's visible in worker output, but continue so
+  // safety-critical alerts (smoke alarm, human help) are never silently dropped.
+  console.error(JSON.stringify({component:'worker',event:'MONGO_WRITE_FAILED',eventId:e.id,error:mongoErr?.message,time:new Date().toISOString()}));
+  await c.query('UPDATE events SET last_error=$3 WHERE tenant_id=$1 AND id=$2',[e.tenant_id,e.id,'MONGO_UNAVAILABLE']);
  }
  // Serialize grouping across workers for a single device, including different event IDs.
  await c.query('SELECT id FROM devices WHERE id=$1 FOR UPDATE',[e.device_id]);
@@ -44,7 +48,7 @@ export async function processOne(tenantId=null){
   if(!match&&['CRITICAL','HIGH'].includes(a.severity))await notify(c,a);
   await live(c,actor,e.house_id,match?'ALERT_UPDATED':'ALERT_CREATED',dto(a),e.correlation_id);
  }
- await c.query("UPDATE events SET processing_state='CONSISTENT',envelope=NULL,last_error=NULL WHERE tenant_id=$1 AND id=$2",[e.tenant_id,e.id]);
+ await c.query("UPDATE events SET processing_state='CONSISTENT',envelope=NULL,last_error=CASE WHEN last_error='MONGO_UNAVAILABLE' THEN 'MONGO_UNAVAILABLE' ELSE NULL END WHERE tenant_id=$1 AND id=$2",[e.tenant_id,e.id]);
  await live(c,actor,e.house_id,'EVENT_CREATED',{eventId:e.id,deviceId:e.device_id,type:e.type},e.correlation_id);
  return true;
  });
